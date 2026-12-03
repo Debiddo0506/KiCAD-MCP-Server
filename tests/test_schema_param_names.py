@@ -59,8 +59,6 @@ pytestmark = [
 
 # zod-declared (or object-literal-sent) keys the Python handler never reads.
 KNOWN_ZOD_UNREAD: Dict[str, Set[str]] = {
-    "align_components": {"alignmentType", "referenceComponent"},
-    "duplicate_component": {"count", "offset"},
     "list_libraries": {"search_paths"},
     "place_component_array": {"columnSpacing", "footprint", "rowSpacing", "startReference"},
     "set_design_rules": {"courtyardClearance", "requireCourtyard"},
@@ -69,8 +67,6 @@ KNOWN_ZOD_UNREAD: Dict[str, Set[str]] = {
 # tool_schemas.py property names the Python handler never reads.
 KNOWN_JSONRPC_UNREAD: Dict[str, Set[str]] = {
     "add_schematic_component": {"symbol"},
-    "align_components": {"direction"},
-    "duplicate_component": {"offsetX", "offsetY", "sourceReference"},
     "place_component_array": {"footprint", "startNumber", "startX", "startY"},
     "route_trace": {"netName", "points"},
 }

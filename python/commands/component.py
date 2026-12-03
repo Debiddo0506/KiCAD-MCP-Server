@@ -1772,7 +1772,7 @@ class ComponentCommands(PlacementOptimizerCommands):
             }
 
     def align_components(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Align multiple components along a line or distribute them evenly"""
+        """Align multiple components along a line, grid, or board edge"""
         try:
             if not self.board:
                 return {
@@ -1782,9 +1782,19 @@ class ComponentCommands(PlacementOptimizerCommands):
                 }
 
             references = params.get("references", [])
-            alignment = params.get("alignment", "horizontal")  # horizontal, vertical, or edge
-            distribution = params.get("distribution", "none")  # none, equal, or spacing
+            # alignmentType is what the Node zod schema declares, direction is
+            # in the JSON-RPC schema, and alignment is kept for legacy callers.
+            alignment = (
+                params.get("alignmentType")
+                or params.get("direction")
+                or params.get("alignment")
+                or "horizontal"
+            )
             spacing = params.get("spacing")
+            distribution = params.get("distribution") or (
+                "spacing" if spacing is not None else "none"
+            )
+            reference_component = params.get("referenceComponent")
 
             if not references or len(references) < 2:
                 return {
@@ -1805,11 +1815,34 @@ class ComponentCommands(PlacementOptimizerCommands):
                     }
                 components.append(module)
 
+            anchor_pos = None
+            if reference_component:
+                anchor_module = self.board.FindFootprintByReference(reference_component)
+                if not anchor_module:
+                    return {
+                        "success": False,
+                        "message": "Component not found",
+                        "errorDetails": f"Could not find referenceComponent: {reference_component}",
+                    }
+                anchor_pos = anchor_module.GetPosition()
+
             # Perform alignment based on selected option
             if alignment == "horizontal":
-                self._align_components_horizontally(components, distribution, spacing)
+                self._align_components_horizontally(
+                    components,
+                    distribution,
+                    spacing,
+                    anchor_y=anchor_pos.y if anchor_pos is not None else None,
+                )
             elif alignment == "vertical":
-                self._align_components_vertically(components, distribution, spacing)
+                self._align_components_vertically(
+                    components,
+                    distribution,
+                    spacing,
+                    anchor_x=anchor_pos.x if anchor_pos is not None else None,
+                )
+            elif alignment == "grid":
+                self._align_components_grid(components, spacing, anchor_pos=anchor_pos)
             elif alignment == "edge":
                 edge = params.get("edge")
                 if not edge:
@@ -1823,7 +1856,7 @@ class ComponentCommands(PlacementOptimizerCommands):
                 return {
                     "success": False,
                     "message": "Invalid alignment option",
-                    "errorDetails": "Alignment must be 'horizontal', 'vertical', or 'edge'",
+                    "errorDetails": "Alignment must be 'horizontal', 'vertical', 'grid', or 'edge'",
                 }
 
             # Prepare result data
@@ -1854,8 +1887,25 @@ class ComponentCommands(PlacementOptimizerCommands):
                 "errorDetails": str(e),
             }
 
+    def _next_available_reference(self, base_ref: str, *, skip_same: bool = False) -> str:
+        """Return an unused component reference based on base_ref."""
+        m = re.match(r"^(.*?)(\d+)$", base_ref)
+        if m:
+            prefix, num = m.group(1), int(m.group(2))
+            if skip_same:
+                num += 1
+            while self.board.FindFootprintByReference(f"{prefix}{num}"):
+                num += 1
+            return f"{prefix}{num}"
+        idx = 2 if skip_same else 1
+        candidate = base_ref if not skip_same else f"{base_ref}_{idx}"
+        while self.board.FindFootprintByReference(candidate):
+            idx += 1
+            candidate = f"{base_ref}_{idx}"
+        return candidate
+
     def duplicate_component(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Duplicate an existing component"""
+        """Duplicate an existing component one or more times"""
         try:
             if not self.board:
                 return {
@@ -1864,16 +1914,28 @@ class ComponentCommands(PlacementOptimizerCommands):
                     "errorDetails": "Load or create a board first",
                 }
 
-            reference = params.get("reference")
+            # reference is used by the Node zod schema; sourceReference by JSON-RPC.
+            reference = params.get("reference") or params.get("sourceReference")
             new_reference = params.get("newReference")
             position = params.get("position")
+            offset = params.get("offset")
+            offset_x = params.get("offsetX")
+            offset_y = params.get("offsetY")
             rotation = params.get("rotation")
+            count_raw = params.get("count", 1)
+            count = 1 if count_raw is None else int(count_raw)
 
-            if not reference or not new_reference:
+            if not reference:
                 return {
                     "success": False,
                     "message": "Missing parameters",
-                    "errorDetails": "reference and newReference are required",
+                    "errorDetails": "reference (or sourceReference) is required",
+                }
+            if count < 1:
+                return {
+                    "success": False,
+                    "message": "Invalid count",
+                    "errorDetails": "count must be at least 1",
                 }
 
             # Find the source component
@@ -1885,68 +1947,100 @@ class ComponentCommands(PlacementOptimizerCommands):
                     "errorDetails": f"Could not find component: {reference}",
                 }
 
-            # Check if new reference already exists
-            if self.board.FindFootprintByReference(new_reference):
+            if count == 1 and new_reference and self.board.FindFootprintByReference(new_reference):
                 return {
                     "success": False,
                     "message": "Reference already exists",
                     "errorDetails": f"A component with reference {new_reference} already exists",
                 }
 
-            # Create new footprint with the same properties
-            new_module = pcbnew.FOOTPRINT(self.board)
-            # For KiCAD 9.x compatibility, use SetFPID instead of SetFootprintName
-            new_module.SetFPID(source.GetFPID())
-            new_module.SetValue(source.GetValue())
-            new_module.SetReference(new_reference)
-            new_module.SetLayer(source.GetLayer())
+            def _unit_scale(unit: str) -> int:
+                if unit == "mm":
+                    return 1000000
+                if unit == "mil":
+                    return 25400
+                return 25400000
 
-            # Copy pads and other items
-            for pad in source.Pads():
-                new_pad = pcbnew.PAD(new_module)
-                new_pad.Copy(pad)
-                new_module.Add(new_pad)
+            if isinstance(offset, dict):
+                oscale = _unit_scale(offset.get("unit", "mm"))
+                dx_nm = int(offset.get("x", 0) * oscale)
+                dy_nm = int(offset.get("y", 0) * oscale)
+            elif offset_x is not None or offset_y is not None:
+                dx_nm = int(float(offset_x or 0) * 1000000)
+                dy_nm = int(float(offset_y or 0) * 1000000)
+            else:
+                dx_nm, dy_nm = 5000000, 0
 
-            # Set position if provided, otherwise use offset from original
+            source_pos = source.GetPosition()
             if position:
-                scale = (
-                    1000000
-                    if position.get("unit", "mm") == "mm"
-                    else (25400 if position.get("unit", "mm") == "mil" else 25400000)
-                )  # mm, mil, or inch to nm
-                x_nm = int(position["x"] * scale)
-                y_nm = int(position["y"] * scale)
+                pscale = _unit_scale(position.get("unit", "mm"))
+                base_x = int(position["x"] * pscale)
+                base_y = int(position["y"] * pscale)
+            else:
+                base_x = source_pos.x + dx_nm
+                base_y = source_pos.y + dy_nm
+
+            created: List[Dict[str, Any]] = []
+            for copy_idx in range(count):
+                if (
+                    copy_idx == 0
+                    and new_reference
+                    and not self.board.FindFootprintByReference(new_reference)
+                ):
+                    target_ref = new_reference
+                else:
+                    seed_ref = created[-1]["reference"] if created else (new_reference or reference)
+                    target_ref = self._next_available_reference(
+                        seed_ref, skip_same=(created != [] or not new_reference)
+                    )
+
+                new_module = pcbnew.FOOTPRINT(self.board)
+                new_module.SetFPID(source.GetFPID())
+                new_module.SetValue(source.GetValue())
+                new_module.SetReference(target_ref)
+                new_module.SetLayer(source.GetLayer())
+
+                for pad in source.Pads():
+                    new_pad = pcbnew.PAD(new_module)
+                    new_pad.Copy(pad)
+                    new_module.Add(new_pad)
+
+                x_nm = base_x + copy_idx * dx_nm
+                y_nm = base_y + copy_idx * dy_nm
                 new_module.SetPosition(pcbnew.VECTOR2I(x_nm, y_nm))
-            else:
-                # Offset by 5mm
-                source_pos = source.GetPosition()
-                new_module.SetPosition(pcbnew.VECTOR2I(source_pos.x + 5000000, source_pos.y))
 
-            # Set rotation if provided, otherwise use same as original
-            if rotation is not None:
-                rotation_angle = pcbnew.EDA_ANGLE(rotation, pcbnew.DEGREES_T)
-                new_module.SetOrientation(rotation_angle)
-            else:
-                new_module.SetOrientation(source.GetOrientation())
+                if rotation is not None:
+                    rotation_angle = pcbnew.EDA_ANGLE(rotation, pcbnew.DEGREES_T)
+                    new_module.SetOrientation(rotation_angle)
+                else:
+                    new_module.SetOrientation(source.GetOrientation())
 
-            # Add to board
-            self.board.Add(new_module)
+                self.board.Add(new_module)
+                pos = new_module.GetPosition()
+                created.append(
+                    {
+                        "reference": target_ref,
+                        "value": new_module.GetValue(),
+                        "footprint": new_module.GetFPIDAsString(),
+                        "position": {"x": pos.x / 1000000, "y": pos.y / 1000000, "unit": "mm"},
+                        "rotation": new_module.GetOrientation().AsDegrees(),
+                        "layer": self.board.GetLayerName(new_module.GetLayer()),
+                    }
+                )
 
-            # Get final position in mm
-            pos = new_module.GetPosition()
-
-            return {
+            result: Dict[str, Any] = {
                 "success": True,
-                "message": f"Duplicated component {reference} to {new_reference}",
-                "component": {
-                    "reference": new_reference,
-                    "value": new_module.GetValue(),
-                    "footprint": new_module.GetFPIDAsString(),
-                    "position": {"x": pos.x / 1000000, "y": pos.y / 1000000, "unit": "mm"},
-                    "rotation": new_module.GetOrientation().AsDegrees(),
-                    "layer": self.board.GetLayerName(new_module.GetLayer()),
-                },
+                "message": (
+                    f"Duplicated component {reference} to {created[0]['reference']}"
+                    if count == 1
+                    else f"Duplicated component {reference} {count} times"
+                ),
+                "component": created[0],
             }
+            if count > 1:
+                result["components"] = created
+                result["count"] = len(created)
+            return result
 
         except Exception as e:
             logger.error(f"Error duplicating component: {str(e)}")
@@ -2062,15 +2156,21 @@ class ComponentCommands(PlacementOptimizerCommands):
         return placed
 
     def _align_components_horizontally(
-        self, components: List[pcbnew.FOOTPRINT], distribution: str, spacing: Optional[float]
+        self,
+        components: List[pcbnew.FOOTPRINT],
+        distribution: str,
+        spacing: Optional[float],
+        anchor_y: Optional[int] = None,
     ) -> None:
         """Align components horizontally and optionally distribute them"""
         if not components:
             return
 
-        # Find the average Y coordinate
-        y_sum = sum(module.GetPosition().y for module in components)
-        y_avg = y_sum // len(components)
+        y_target = (
+            anchor_y
+            if anchor_y is not None
+            else (sum(module.GetPosition().y for module in components) // len(components))
+        )
 
         # Sort components by X position
         components.sort(key=lambda m: m.GetPosition().x)
@@ -2078,7 +2178,7 @@ class ComponentCommands(PlacementOptimizerCommands):
         # Set Y coordinate for all components
         for module in components:
             pos = module.GetPosition()
-            module.SetPosition(pcbnew.VECTOR2I(pos.x, y_avg))
+            module.SetPosition(pcbnew.VECTOR2I(pos.x, y_target))
 
         # Handle distribution if requested
         if distribution == "equal" and len(components) > 1:
@@ -2108,15 +2208,21 @@ class ComponentCommands(PlacementOptimizerCommands):
                 components[i].SetPosition(pcbnew.VECTOR2I(x_current, pos.y))
 
     def _align_components_vertically(
-        self, components: List[pcbnew.FOOTPRINT], distribution: str, spacing: Optional[float]
+        self,
+        components: List[pcbnew.FOOTPRINT],
+        distribution: str,
+        spacing: Optional[float],
+        anchor_x: Optional[int] = None,
     ) -> None:
         """Align components vertically and optionally distribute them"""
         if not components:
             return
 
-        # Find the average X coordinate
-        x_sum = sum(module.GetPosition().x for module in components)
-        x_avg = x_sum // len(components)
+        x_target = (
+            anchor_x
+            if anchor_x is not None
+            else (sum(module.GetPosition().x for module in components) // len(components))
+        )
 
         # Sort components by Y position
         components.sort(key=lambda m: m.GetPosition().y)
@@ -2124,7 +2230,7 @@ class ComponentCommands(PlacementOptimizerCommands):
         # Set X coordinate for all components
         for module in components:
             pos = module.GetPosition()
-            module.SetPosition(pcbnew.VECTOR2I(x_avg, pos.y))
+            module.SetPosition(pcbnew.VECTOR2I(x_target, pos.y))
 
         # Handle distribution if requested
         if distribution == "equal" and len(components) > 1:
@@ -2152,6 +2258,29 @@ class ComponentCommands(PlacementOptimizerCommands):
                 pos = components[i].GetPosition()
                 y_current += spacing_nm
                 components[i].SetPosition(pcbnew.VECTOR2I(pos.x, y_current))
+
+    def _align_components_grid(
+        self,
+        components: List[pcbnew.FOOTPRINT],
+        spacing: Optional[float],
+        anchor_pos: Optional[pcbnew.VECTOR2I] = None,
+    ) -> None:
+        """Arrange components in a square-ish grid anchored at anchor_pos or bounding min."""
+        if not components:
+            return
+        spacing_nm = int((spacing if spacing is not None else 5.0) * 1000000)
+        cols = math.ceil(math.sqrt(len(components)))
+        start_x = (
+            anchor_pos.x if anchor_pos is not None else min(m.GetPosition().x for m in components)
+        )
+        start_y = (
+            anchor_pos.y if anchor_pos is not None else min(m.GetPosition().y for m in components)
+        )
+        for idx, module in enumerate(components):
+            row, col = divmod(idx, cols)
+            module.SetPosition(
+                pcbnew.VECTOR2I(start_x + col * spacing_nm, start_y + row * spacing_nm)
+            )
 
     def _align_components_to_edge(self, components: List[pcbnew.FOOTPRINT], edge: str) -> None:
         """Align components to the specified edge of the board"""
