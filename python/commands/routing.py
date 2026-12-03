@@ -855,7 +855,7 @@ class RoutingCommands:
             }
 
     def route_trace(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Route a trace between two points or pads"""
+        """Route a trace between two points/pads or along a polyline of waypoints"""
         try:
             if not self.board:
                 return {
@@ -866,16 +866,35 @@ class RoutingCommands:
 
             start = params.get("start")
             end = params.get("end")
+            points = params.get("points")
             layer = params.get("layer", "F.Cu")
             width = params.get("width")
-            net = params.get("net")
+            # net is used by Node zod; netName is declared by tool_schemas.py JSON-RPC.
+            net = params.get("net") or params.get("netName")
             via = params.get("via", False)
 
-            if not start or not end:
+            if points is not None:
+                if not isinstance(points, list) or len(points) < 2:
+                    return {
+                        "success": False,
+                        "message": "Invalid points",
+                        "errorDetails": "points must contain at least two [x, y] coordinates",
+                    }
+                waypoints = [
+                    (
+                        {"x": float(pt[0]), "y": float(pt[1]), "unit": "mm"}
+                        if isinstance(pt, (list, tuple))
+                        else pt
+                    )
+                    for pt in points
+                ]
+            elif start and end:
+                waypoints = [start, end]
+            else:
                 return {
                     "success": False,
                     "message": "Missing parameters",
-                    "errorDetails": "start and end points are required",
+                    "errorDetails": "start and end points (or points list) are required",
                 }
 
             # Get layer ID
@@ -895,32 +914,53 @@ class RoutingCommands:
                     "errorDetails": f"Layer '{layer}' is not enabled on this board",
                 }
 
-            # Get start point
-            start_point = self._get_point(start)
-            end_point = self._get_point(end)
+            resolved_points = [self._get_point(pt) for pt in waypoints]
 
-            # Create track segment
-            track = pcbnew.PCB_TRACK(self.board)
-            track.SetStart(start_point)
-            track.SetEnd(end_point)
-            track.SetLayer(layer_id)
-
-            # Set width (default to board's current track width)
-            if width:
-                track.SetWidth(int(width * 1000000))  # Convert mm to nm
-            else:
-                track.SetWidth(self.board.GetDesignSettings().GetCurrentTrackWidth())
-
-            # Set net if provided
+            net_obj = None
             if net:
                 netinfo = self.board.GetNetInfo()
                 nets_map = netinfo.NetsByName()
                 if nets_map.has_key(net):
                     net_obj = nets_map[net]
-                    track.SetNet(net_obj)
 
-            # Add track to board
-            self.board.Add(track)
+            width_nm = (
+                int(width * 1000000)
+                if width
+                else self.board.GetDesignSettings().GetCurrentTrackWidth()
+            )
+
+            segments = []
+            last_track = None
+            for seg_start, seg_end in zip(resolved_points, resolved_points[1:]):
+                track = pcbnew.PCB_TRACK(self.board)
+                track.SetStart(seg_start)
+                track.SetEnd(seg_end)
+                track.SetLayer(layer_id)
+                track.SetWidth(width_nm)
+                if net_obj is not None:
+                    track.SetNet(net_obj)
+                self.board.Add(track)
+                last_track = track
+                segments.append(
+                    {
+                        "start": {
+                            "x": seg_start.x / 1000000,
+                            "y": seg_start.y / 1000000,
+                            "unit": "mm",
+                        },
+                        "end": {
+                            "x": seg_end.x / 1000000,
+                            "y": seg_end.y / 1000000,
+                            "unit": "mm",
+                        },
+                        "layer": layer,
+                        "width": track.GetWidth() / 1000000,
+                        "net": net,
+                    }
+                )
+
+            start_point = resolved_points[0]
+            end_point = resolved_points[-1]
 
             # Add via if requested and net is specified
             if via and net:
@@ -936,7 +976,7 @@ class RoutingCommands:
                     }
                 )
 
-            return {
+            result: Dict[str, Any] = {
                 "success": True,
                 "message": "Added trace",
                 "trace": {
@@ -951,10 +991,14 @@ class RoutingCommands:
                         "unit": "mm",
                     },
                     "layer": layer,
-                    "width": track.GetWidth() / 1000000,
+                    "width": (last_track.GetWidth() if last_track else width_nm) / 1000000,
                     "net": net,
                 },
             }
+            if len(segments) > 1:
+                result["traces"] = segments
+                result["segmentCount"] = len(segments)
+            return result
 
         except Exception as e:
             logger.error(f"Error routing trace: {str(e)}")

@@ -273,8 +273,21 @@ class LibraryManager:
         """
         return PlatformHelper.find_kicad_3rd_party_dir()
 
-    def list_libraries(self) -> List[str]:
-        """Get list of available library nicknames"""
+    def list_libraries(self, search_paths: Optional[List[str]] = None) -> List[str]:
+        """Get list of available library nicknames, optionally scanning search_paths."""
+        if search_paths:
+            for raw_path in search_paths:
+                if not raw_path:
+                    continue
+                candidate = Path(os.path.expanduser(str(raw_path)))
+                if not candidate.exists():
+                    continue
+                if candidate.is_dir() and candidate.suffix == ".pretty":
+                    self.libraries.setdefault(candidate.stem, str(candidate))
+                elif candidate.is_dir():
+                    for lib_dir in sorted(candidate.glob("*.pretty")):
+                        if lib_dir.is_dir():
+                            self.libraries.setdefault(lib_dir.stem, str(lib_dir))
         return list(self.libraries.keys())
 
     def get_library_path(self, nickname: str) -> Optional[str]:
@@ -445,7 +458,8 @@ class LibraryCommands:
     def list_libraries(self, params: Dict) -> Dict:
         """List all available footprint libraries"""
         try:
-            libraries = self.library_manager.list_libraries()
+            search_paths = params.get("search_paths")
+            libraries = self.library_manager.list_libraries(search_paths=search_paths)
             return {"success": True, "libraries": libraries, "count": len(libraries)}
         except Exception as e:
             logger.error(f"Error listing libraries: {e}")
