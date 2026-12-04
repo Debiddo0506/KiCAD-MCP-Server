@@ -61,11 +61,164 @@ class ConnectionManager:
             return None
 
     @staticmethod
+    def _extract_lib_symbol_block(text: str, lib_id: str) -> Optional[str]:
+        """Return raw `(symbol "<lib_id>" ...)` block from `text`'s `lib_symbols`, if present."""
+        import sexpdata
+        from utils.sexpr_format import iter_child_offsets, match_paren, unescape_sexpr_string
+
+        for offset in iter_child_offsets(text):
+            if not text.startswith("(lib_symbols", offset):
+                continue
+            end = match_paren(text, offset)
+            if end == -1:
+                return None
+            lib_block = text[offset : end + 1]
+            for child in iter_child_offsets(lib_block):
+                if not lib_block.startswith("(symbol", child):
+                    continue
+                cend = match_paren(lib_block, child)
+                if cend == -1:
+                    continue
+                sym_block = lib_block[child : cend + 1]
+                # Inspect the symbol name token right after "(symbol "
+                try:
+                    header_end = sym_block.find("\n")
+                    head_line = sym_block[:header_end] if header_end != -1 else sym_block
+                    if f'"{lib_id}"' in head_line:
+                        return sym_block
+                    parsed = sexpdata.loads(sym_block)
+                    if (
+                        isinstance(parsed, list)
+                        and len(parsed) > 1
+                        and unescape_sexpr_string(str(parsed[1])) == lib_id
+                    ):
+                        return sym_block
+                except Exception:
+                    continue
+            return None
+        return None
+
+    @staticmethod
+    def _find_project_power_symbol(
+        schematic_path: Path, net_name: str
+    ) -> Optional[tuple[str, Optional[str]]]:
+        """Return `(lib_id, lib_def_block)` if *net_name* matches a power symbol in the project."""
+        if not schematic_path.is_file():
+            return None
+        try:
+            import re
+            from utils.file_io import read_text_preserve_newline
+            from utils.sexpr_format import (
+                QUOTED_VALUE,
+                iter_child_offsets,
+                match_paren,
+                unescape_sexpr_string,
+            )
+            from utils.sheet_tree import instance_paths, sheet_tree
+            from utils.symbol_instances import power_lib_ids
+        except Exception as exc:
+            logger.debug("Power symbol scan helpers unavailable: %s", exc)
+            return None
+
+        root, _paths = instance_paths(schematic_path)
+        sheets: List[Path] = sheet_tree(root) if root is not None else []
+        resolved = {str(p.resolve()) for p in sheets}
+        if str(schematic_path.resolve()) not in resolved:
+            sheets.append(schematic_path)
+
+        lib_id_re = re.compile(rf"\(lib_id\s+{QUOTED_VALUE}")
+        value_re = re.compile(rf'\(property\s+"Value"\s+{QUOTED_VALUE}')
+
+        matched_lib_id: Optional[str] = None
+        sheet_texts: List[str] = []
+        for sheet in sheets:
+            if not sheet.is_file():
+                continue
+            try:
+                text, _ = read_text_preserve_newline(sheet)
+            except (OSError, UnicodeDecodeError):
+                continue
+            sheet_texts.append(text)
+            pwr_ids = power_lib_ids(text)
+            for offset in iter_child_offsets(text):
+                if not text.startswith("(symbol", offset):
+                    continue
+                end = match_paren(text, offset)
+                if end == -1:
+                    continue
+                block = text[offset : end + 1]
+                m_lib = lib_id_re.search(block)
+                if not m_lib:
+                    continue  # lib_symbols entry or non-placed symbol
+                lib_id = unescape_sexpr_string(m_lib.group(1))
+                if not (lib_id.lower().startswith("power:") or lib_id in pwr_ids):
+                    continue
+                m_val = value_re.search(block)
+                val = unescape_sexpr_string(m_val.group(1)) if m_val else ""
+                if val == net_name:
+                    matched_lib_id = lib_id
+                    break
+            if matched_lib_id is not None:
+                break
+
+        if matched_lib_id is None:
+            return None
+
+        lib_def_block: Optional[str] = None
+        for text in sheet_texts:
+            lib_def_block = ConnectionManager._extract_lib_symbol_block(text, matched_lib_id)
+            if lib_def_block is not None:
+                break
+        return matched_lib_id, lib_def_block
+
+    @staticmethod
+    def _ensure_power_lib_symbol(
+        schematic_path: Path, lib_id: str, lib_def_block: Optional[str]
+    ) -> Optional[str]:
+        """Ensure `(symbol "<lib_id>" ...)` is present in `schematic_path`'s `lib_symbols`."""
+        from utils.file_io import read_text_preserve_newline, write_text_atomic
+        from utils.sexpr_format import match_paren
+
+        existing_block = None
+        content, newline = read_text_preserve_newline(schematic_path)
+        existing_block = ConnectionManager._extract_lib_symbol_block(content, lib_id)
+        if existing_block is not None:
+            return existing_block
+
+        if lib_def_block is not None:
+            indented_lines = [
+                ("    " + line if line.strip() else line) for line in lib_def_block.split("\n")
+            ]
+            indented_block = "\n".join(indented_lines)
+            lib_sym_start = content.find("(lib_symbols")
+            if lib_sym_start != -1:
+                lib_sym_end = match_paren(content, lib_sym_start)
+                if lib_sym_end != -1:
+                    updated = (
+                        content[:lib_sym_end]
+                        + "\n    "
+                        + indented_block
+                        + "\n  "
+                        + content[lib_sym_end:]
+                    )
+                    write_text_atomic(schematic_path, updated, newline)
+                    return lib_def_block
+
+        from commands.dynamic_symbol_loader import DynamicSymbolLoader
+
+        library_name, symbol_name = lib_id.split(":", 1) if ":" in lib_id else ("power", lib_id)
+        loader = DynamicSymbolLoader()
+        loader.inject_symbol_into_schematic(schematic_path, library_name, symbol_name)
+        new_content, _ = read_text_preserve_newline(schematic_path)
+        return ConnectionManager._extract_lib_symbol_block(new_content, lib_id)
+
+    @staticmethod
     def connect_to_net(
         schematic_path: Path, component_ref: str, pin_name: str, net_name: str
     ) -> Dict[str, Any]:
         """
-        Connect a component pin to a named net using a wire stub and label.
+        Connect a component pin to a named net using a wire stub and label
+        (or a matching project power symbol when the net is named by power symbols).
 
         Args:
             schematic_path: Path to .kicad_sch file
@@ -77,7 +230,7 @@ class ConnectionManager:
             Dict with keys:
               success        – bool
               pin_location   – [x, y] exact pin endpoint used (present on success)
-              label_location – [x, y] where the net label was placed (present on success)
+              label_location – [x, y] where the net label / power symbol was placed
               wire_stub      – [[x1,y1],[x2,y2]] the wire segment added (present on success)
               message        – human-readable status
         """
@@ -121,6 +274,72 @@ class ConnectionManager:
                 msg = "Failed to create wire stub for net connection"
                 logger.error(msg)
                 return {"success": False, "message": msg}
+
+            # If the project already names this net via a power symbol (e.g. power:+1V8,
+            # power:GND), place that power symbol at the stub end rather than a local label
+            # so sub-sheet pins join the global power net instead of a sheet-local net (#634).
+            power_match = ConnectionManager._find_project_power_symbol(schematic_path, net_name)
+            if power_match is not None:
+                import sexpdata
+                from commands.dynamic_symbol_loader import DynamicSymbolLoader
+                from utils.power_reference import allocate_power_reference
+
+                lib_id, lib_def_block = power_match
+                library_name, symbol_name = (
+                    lib_id.split(":", 1) if ":" in lib_id else ("power", lib_id)
+                )
+                ensured_def = ConnectionManager._ensure_power_lib_symbol(
+                    schematic_path, lib_id, lib_def_block
+                )
+                pin_dx, pin_dy = 0.0, 0.0
+                if ensured_def:
+                    try:
+                        lib_pins = WireManager._parse_lib_pins(sexpdata.loads(ensured_def), unit=1)
+                        if lib_pins:
+                            pin_dx, pin_dy = lib_pins[0]
+                    except Exception:
+                        pass
+
+                sym_x = round(stub_end[0] - pin_dx, 4)
+                sym_y = round(stub_end[1] + pin_dy, 4)
+                ref = allocate_power_reference(schematic_path, "#PWR") or "#PWR?"
+                loader = DynamicSymbolLoader()
+                placed = loader.create_component_instance(
+                    schematic_path,
+                    library_name,
+                    symbol_name,
+                    reference=ref,
+                    value=net_name,
+                    x=sym_x,
+                    y=sym_y,
+                )
+                if not placed:
+                    msg = f"Failed to place power symbol '{lib_id}' for net '{net_name}'"
+                    logger.error(msg)
+                    return {"success": False, "message": msg}
+
+                # create_component_instance snaps origin to the 1.27mm schematic grid;
+                # add a short bridge segment if stub_end was off-grid so endpoints meet.
+                snapped_x = round(round(sym_x / 1.27) * 1.27, 2)
+                snapped_y = round(round(sym_y / 1.27) * 1.27, 2)
+                actual_pin = [round(snapped_x + pin_dx, 4), round(snapped_y - pin_dy, 4)]
+                if (
+                    abs(actual_pin[0] - stub_end[0]) > 1e-4
+                    or abs(actual_pin[1] - stub_end[1]) > 1e-4
+                ):
+                    WireManager.add_wire(schematic_path, stub_end, actual_pin)
+
+                logger.info(
+                    f"Connected {component_ref}/{pin_name} to power net '{net_name}' ({lib_id} {ref})"
+                )
+                return {
+                    "success": True,
+                    "message": f"Connected {component_ref}/{pin_name} to power net '{net_name}' ({lib_id} {ref})",
+                    "pin_location": pin_loc,
+                    "label_location": actual_pin,
+                    "wire_stub": [pin_loc, stub_end],
+                    "power_symbol": {"lib_id": lib_id, "reference": ref},
+                }
 
             # Add label at the end of the stub using WireManager
             label_success = WireManager.add_label(
