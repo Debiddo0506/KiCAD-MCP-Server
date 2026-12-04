@@ -463,7 +463,12 @@ BOARD_TOOLS = [
     {
         "name": "set_active_layer",
         "title": "Set Active Layer",
-        "description": "Sets the currently active layer for drawing operations.",
+        "description": (
+            "Validate a board layer and attempt to set the active layer. Note: active layer is "
+            "PCB editor UI state — KiCad 9/10's headless SWIG BOARD API does not expose it and IPC "
+            "refuses it while KiCad owns the live board. Pass explicit layer parameters to "
+            "drawing and routing tools instead."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {

@@ -140,7 +140,7 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
   // ------------------------------------------------------
   server.tool(
     "set_active_layer",
-    "Set the currently active PCB layer by name (e.g. F.Cu, B.Cu).",
+    "Validate a board layer and attempt to set the active PCB layer by name (e.g. F.Cu, B.Cu). Unsupported on KiCad 9/10 headless SWIG (BOARD has no editor active-layer state); pass explicit layer parameters to tools instead.",
     {
       layer: z.string().describe("Layer name to set as active"),
     },

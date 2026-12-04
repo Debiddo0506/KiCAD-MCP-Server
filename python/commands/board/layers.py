@@ -179,7 +179,20 @@ class BoardLayerCommands:
                     "errorDetails": f"Layer '{layer}' is not enabled on this board",
                 }
 
-            # Set active layer
+            # Set active layer (UI editor state; absent on KiCad 9/10 SWIG BOARD)
+            if not hasattr(self.board, "SetActiveLayer"):
+                return {
+                    "success": False,
+                    "supported": False,
+                    "message": "Setting active layer is not supported in headless SWIG mode",
+                    "errorDetails": (
+                        "KiCad's SWIG BOARD API does not expose editor active-layer state "
+                        "(BOARD.SetActiveLayer is unavailable). Validated that layer "
+                        f"'{layer}' (id {layer_id}) exists and is enabled on this board."
+                    ),
+                    "layer": {"name": layer, "id": layer_id, "enabled": True},
+                }
+
             self.board.SetActiveLayer(layer_id)
 
             return {
